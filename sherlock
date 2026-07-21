@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+import sys
+import os
+import subprocess
+import re
+import time
+import threading
+import queue
+import json
+
+# Color codes
+GREEN = "\033[1;32m"
+RED = "\033[1;31m"
+BLUE = "\033[1;34m"
+CYAN = "\033[1;36m"
+YELLOW = "\033[1;33m"
+BOLD = "\033[1m"
+RESET = "\033[0m"
+CLEAR_LINE = "\033[K"
+MOVE_UP = "\033[A"
+
+def find_real_sherlock():
+    for path in ["/opt/homebrew/bin/sherlock", "/usr/local/bin/sherlock"]:
+        if os.path.exists(path) and path != __file__:
+            return path
+    # Search PATH excluding our own directory
+    our_dir = os.path.dirname(os.path.abspath(__file__))
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        if os.path.abspath(folder) == our_dir:
+            continue
+        candidate = os.path.join(folder, "sherlock")
+        if os.path.exists(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+def get_total_sites():
+    # Try to load from Cellar resources/data.json
+    import importlib.util
+    try:
+        spec = importlib.util.find_spec("sherlock_project")
+        if spec and spec.submodule_search_locations:
+            pkg_dir = spec.submodule_search_locations[0]
+            data_json_path = os.path.join(pkg_dir, "resources", "data.json")
+            if os.path.exists(data_json_path):
+                with open(data_json_path, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                    sites = [k for k in data.keys() if not k.startswith("$")]
+                    return len(sites)
+    except Exception:
+        pass
+    return 400
+
+# Shared state
+class ScanState:
+    def __init__(self, total_sites):
+        self.total_sites = total_sites
+        self.checked_count = 0
+        self.found_count = 0
+        self.current_site = "Initializing..."
+        self.is_done = False
+        self.new_matches = queue.Queue()
+        self.lock = threading.Lock()
+
+def reader_thread_func(proc, state):
+    plus_pattern = re.compile(r"^\[\+\]\s*([^:]+):\s*(.*)$")
+    minus_pattern = re.compile(r"^\[-\]\s*([^:]+):\s*(.*)$")
+    
+    for line in proc.stdout:
+        line = line.strip()
+        if not line:
+            continue
+            
+        match_plus = plus_pattern.match(line)
+        match_minus = minus_pattern.match(line)
+        
+        with state.lock:
+            if match_plus:
+                site, url = match_plus.groups()
+                state.found_count += 1
+                state.checked_count += 1
+                state.current_site = site
+                state.new_matches.put((site, url))
+            elif match_minus:
+                site, status = match_minus.groups()
+                state.checked_count += 1
+                state.current_site = site
+            else:
+                # Other messages
+                if not line.startswith("[*] Search completed"):
+                    state.current_site = line
+                    
+    with state.lock:
+        state.is_done = True
+
+def main():
+    real_sherlock = find_real_sherlock()
+    if not real_sherlock:
+        print(f"{RED}Error: Real sherlock executable not found in PATH.{RESET}", file=sys.stderr)
+        sys.exit(1)
+        
+    args = sys.argv[1:]
+    if "-h" in args or "--help" in args or "--version" in args:
+        os.execv(real_sherlock, [real_sherlock] + args)
+        
+    # Build args list
+    sub_args = []
+    has_print_all = False
+    usernames = []
+    
+    # Parse usernames properly by skipping option parameters
+    skip_next = False
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in ["--folderoutput", "-fo", "--output", "-o", "--site", "--proxy", "-p", "--json", "-j", "--timeout"]:
+            skip_next = True
+            continue
+        if not arg.startswith("-"):
+            usernames.append(arg)
+            
+    for arg in args:
+        if arg == "--print-found":
+            continue
+        if arg == "--print-all":
+            has_print_all = True
+        sub_args.append(arg)
+        
+    if not has_print_all:
+        sub_args.append("--print-all")
+        
+    if not usernames:
+        # If no usernames are provided, let sherlock handle the error
+        os.execv(real_sherlock, [real_sherlock] + args)
+        
+    # Calculate total sites to scan
+    specified_sites_count = args.count("--site")
+    total_sites = specified_sites_count if specified_sites_count > 0 else get_total_sites()
+    
+    state = ScanState(total_sites)
+    
+    # Run subprocess
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    
+    try:
+        proc = subprocess.Popen(
+            [real_sherlock] + sub_args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=env
+        )
+    except Exception as e:
+        print(f"{RED}Error starting sherlock: {e}{RESET}", file=sys.stderr)
+        sys.exit(1)
+        
+    # Start reader thread
+    reader_thread = threading.Thread(target=reader_thread_func, args=(proc, state), daemon=True)
+    reader_thread.start()
+    
+    # Header
+    username_str = ", ".join(usernames)
+    print(f"\n{BLUE}{BOLD}⎧ 🔎 Sherlock OSINT Dashboard{RESET}")
+    print(f"{BOLD}┝ Target Username:{RESET} {CYAN}{username_str}{RESET}")
+    print(f"{BOLD}┝ Total Sites:{RESET} {total_sites}")
+    print(f"========================================")
+    
+    # Space reservation for 4-line status bar:
+    print("\n\n\n\n", end="")
+    
+    spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    spinner_idx = 0
+    start_time = time.time()
+    
+    def draw_ui(done=False):
+        nonlocal spinner_idx
+        elapsed = time.time() - start_time
+        
+        with state.lock:
+            checked = state.checked_count
+            found = state.found_count
+            current = state.current_site
+            
+        pct = min(100.0, (checked / total_sites) * 100) if total_sites else 0
+        filled = int(pct / 5)
+        bar = "▰" * filled + "▱" * (20 - filled)
+        
+        sys.stdout.write(MOVE_UP * 4)
+        sys.stdout.write(f"\r{CLEAR_LINE}────────────────────────────────────────\n")
+        
+        if done:
+            sys.stdout.write(f"{CLEAR_LINE}{GREEN}{BOLD}✔ Scan Complete!{RESET}\n")
+        else:
+            spin = spinner[spinner_idx % len(spinner)]
+            spinner_idx += 1
+            sys.stdout.write(f"{CLEAR_LINE}{YELLOW}{spin} Scanning:{RESET} [{bar}] {pct:.1f}% ({CYAN}{current}{RESET})\n")
+            
+        sys.stdout.write(f"{CLEAR_LINE}{BOLD}Elapsed:{RESET} {elapsed:.1f}s | {GREEN}Found:{RESET} {found} | {BOLD}Checked:{RESET} {checked}/{total_sites}\n")
+        
+        if done:
+            sys.stdout.write(f"{CLEAR_LINE}{GREEN}{BOLD}Finished in {elapsed:.1f} seconds. Found {found} accounts.{RESET}\n")
+        else:
+            sys.stdout.write(f"{CLEAR_LINE}{BOLD}Status:{RESET} Checking {CYAN}{current}{RESET}...\n")
+            
+        sys.stdout.flush()
+        
+    # Main loop (UI updates at ~12.5 FPS)
+    while not state.is_done:
+        new_matches_to_print = []
+        while not state.new_matches.empty():
+            try:
+                new_matches_to_print.append(state.new_matches.get_nowait())
+            except queue.Empty:
+                break
+                
+        if new_matches_to_print:
+            sys.stdout.write(f"\r{CLEAR_LINE}{MOVE_UP}{CLEAR_LINE}{MOVE_UP}{CLEAR_LINE}{MOVE_UP}{CLEAR_LINE}{MOVE_UP}{CLEAR_LINE}")
+            for site, url in new_matches_to_print:
+                sys.stdout.write(f" {GREEN}🟢 {BOLD}{site}:{RESET} {CYAN}{url}{RESET}\n")
+            sys.stdout.write("\n\n\n\n")
+            sys.stdout.flush()
+            
+        draw_ui()
+        time.sleep(0.08)
+        
+    while not state.new_matches.empty():
+        try:
+            site, url = state.new_matches.get_nowait()
+            sys.stdout.write(f"\r{CLEAR_LINE}{MOVE_UP}{CLEAR_LINE}{MOVE_UP}{CLEAR_LINE}{MOVE_UP}{CLEAR_LINE}{MOVE_UP}{CLEAR_LINE}")
+            sys.stdout.write(f" {GREEN}🟢 {BOLD}{site}:{RESET} {CYAN}{url}{RESET}\n")
+            sys.stdout.write("\n\n\n\n")
+            sys.stdout.flush()
+        except queue.Empty:
+            break
+            
+    draw_ui(done=True)
+    
+    stderr_content = proc.stderr.read()
+    if stderr_content:
+        print(f"\n{RED}Warnings/Errors:{RESET}\n{stderr_content}", file=sys.stderr)
+
+if __name__ == "__main__":
+    main()
