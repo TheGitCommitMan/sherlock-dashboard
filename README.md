@@ -1,6 +1,6 @@
 # Sherlock Real-time Terminal Dashboard
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: CC BY-SA 4.0](https://img.shields.io/badge/License-CC_BY--SA_4.0-lightgrey.svg)](http://creativecommons.org/licenses/by-sa/4.0/)
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/)
 [![Sherlock OSINT](https://img.shields.io/badge/OSINT-Sherlock-green.svg)](https://github.com/sherlock-project/sherlock)
 
@@ -81,4 +81,4 @@ sherlock john --timeout 3
 
 ## License
 
-Distributed under the MIT License. See `LICENSE` for more information.
+Distributed under the Creative Commons Attribution-ShareAlike 4.0 International License (CC BY-SA 4.0). See `LICENSE` for more information.
